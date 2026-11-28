@@ -286,4 +286,18 @@
 // A MCP Test: Control a lamp
 #define LAMP_GPIO GPIO_NUM_18
 
+
+// ===== 双舵机（PCA9685 驱动板，I2C）：小智说话时随机摆动 =====
+#define SERVO_ENABLED             1       // 1=启用舵机  0=关闭
+#define SERVO_I2C_SDA             GPIO_NUM_8
+#define SERVO_I2C_SCL             GPIO_NUM_9
+#define SERVO_I2C_ADDR            0x40    // PCA9685 默认地址（A0~A5 全低）
+#define SERVO1_CHANNEL            0       // 舵机1 接 PCA9685 通道号
+#define SERVO2_CHANNEL            1       // 舵机2 接 PCA9685 通道号
+#define SERVO_NEUTRAL_DEG         90      // 空闲回中角度 (0-180)
+#define SERVO_MIN_DEG             30      // 摆动下限角度
+#define SERVO_MAX_DEG             150     // 摆动上限角度
+#define SERVO_MOVE_INTERVAL_MS    250     // 位置刷新间隔(毫秒)
+#define SERVO_STEP_DEG            12      // 每步最大转角，越大动作越快
+
 #endif // _BOARD_CONFIG_H_
