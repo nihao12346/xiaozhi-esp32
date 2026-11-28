@@ -15,6 +15,13 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <driver/spi_common.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <esp_random.h>
+#include <algorithm>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 
 #if defined(LCD_TYPE_ILI9341_SERIAL)
 #include "esp_lcd_ili9341.h"
@@ -56,12 +63,150 @@ static const gc9a01_lcd_init_cmd_t gc9107_lcd_init_cmds[] = {
     {0xba, (uint8_t[]){0xFF, 0xFF}, 2, 0},
 };
 #endif
- 
+
 #define TAG "CompactWifiBoardLCD"
+
+// ===== 双舵机（PCA9685 驱动板，I2C）：小智说话时随机摆动，空闲回中位 =====
+class Pca9685ServoController {
+public:
+    Pca9685ServoController() {
+#if SERVO_ENABLED
+        i2c_master_bus_config_t bus_cfg = {};
+        bus_cfg.i2c_port = -1;  // 自动选 I2C 端口
+        bus_cfg.sda_io_num = SERVO_I2C_SDA;
+        bus_cfg.scl_io_num = SERVO_I2C_SCL;
+        bus_cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+        bus_cfg.glitch_ignore_cnt = 7;
+        bus_cfg.flags.enable_internal_pullup = true;
+        if (i2c_new_master_bus(&bus_cfg, &bus_) != ESP_OK) {
+            ESP_LOGW(TAG, "Servo I2C bus init failed, servos disabled");
+            return;
+        }
+
+        i2c_device_config_t dev_cfg = {};
+        dev_cfg.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+        dev_cfg.device_address = SERVO_I2C_ADDR;
+        dev_cfg.scl_speed_hz = 400 * 1000;
+        dev_cfg.scl_wait_us = 0;
+        dev_cfg.flags.disable_ack_check = 0;
+        if (i2c_master_bus_add_device(bus_, &dev_cfg, &dev_) != ESP_OK) {
+            ESP_LOGW(TAG, "PCA9685 add device failed, servos disabled");
+            return;
+        }
+
+        if (!InitPca9685()) {
+            ESP_LOGW(TAG, "PCA9685 not responding, servos disabled");
+            return;
+        }
+        ready_ = true;
+
+        angle1_ = SERVO_NEUTRAL_DEG;
+        angle2_ = SERVO_NEUTRAL_DEG;
+        SetChannel(SERVO1_CHANNEL, angle1_);
+        SetChannel(SERVO2_CHANNEL, angle2_);
+
+        xTaskCreate(TaskLoop, "servo_ctrl", 4096, this, 5, &task_handle_);
+#endif
+    }
+
+private:
+    TaskHandle_t task_handle_ = nullptr;
+    i2c_master_bus_handle_t bus_ = nullptr;
+    i2c_master_dev_handle_t dev_ = nullptr;
+    bool ready_ = false;
+    int angle1_ = SERVO_NEUTRAL_DEG;
+    int angle2_ = SERVO_NEUTRAL_DEG;
+    int tick_ = 0;
+
+    static constexpr uint8_t kMode1 = 0x00;
+    static constexpr uint8_t kPrescale = 0xFE;
+    static constexpr uint8_t kLed0OnL = 0x06;
+
+    esp_err_t WriteReg(uint8_t reg, uint8_t value) {
+        uint8_t buf[2] = {reg, value};
+        return i2c_master_transmit(dev_, buf, 2, 100);
+    }
+
+    esp_err_t WriteRegs(uint8_t reg, const uint8_t* data, size_t len) {
+        uint8_t* tx = (uint8_t*)malloc(len + 1);
+        if (!tx) return ESP_ERR_NO_MEM;
+        tx[0] = reg;
+        memcpy(tx + 1, data, len);
+        esp_err_t err = i2c_master_transmit(dev_, tx, len + 1, 100);
+        free(tx);
+        return err;
+    }
+
+    esp_err_t ReadReg(uint8_t reg, uint8_t* out) {
+        return i2c_master_transmit_receive(dev_, &reg, 1, out, 1, 100);
+    }
+
+    bool InitPca9685() {
+        uint8_t mode1 = 0;
+        if (ReadReg(kMode1, &mode1) != ESP_OK) return false;
+        WriteReg(kMode1, (uint8_t)(mode1 | 0x10));              // 置 SLEEP
+        uint8_t prescale = (uint8_t)(25000000.0f / (4096.0f * 50.0f) + 0.5f) - 1;  // 50Hz
+        WriteReg(kPrescale, prescale);
+        WriteReg(kMode1, (uint8_t)((mode1 & ~0x10) | 0x20));    // 清 SLEEP，置自动递增
+        vTaskDelay(pdMS_TO_TICKS(1));
+        return true;
+    }
+
+    void SetChannel(uint8_t ch, int angle) {
+        if (!ready_) return;
+        angle = std::min(std::max(angle, 0), 180);
+        // 0.5ms~2.5ms 脉宽，50Hz 周期 20ms，12-bit(0~4095)
+        float pulse_us = 500.0f + angle / 180.0f * 2000.0f;
+        uint16_t off = (uint16_t)(pulse_us * 4096.0f / 20000.0f);
+        uint8_t buf[4] = {0x00, 0x00, (uint8_t)(off & 0xFF), (uint8_t)(off >> 8)};
+        WriteRegs(kLed0OnL + ch * 4, buf, 4);
+    }
+
+    static int Approach(int cur, int target, int step) {
+        if (cur < target) return std::min(cur + step, target);
+        if (cur > target) return std::max(cur - step, target);
+        return cur;
+    }
+
+    int RandomAngle() const {
+        return SERVO_MIN_DEG + (esp_random() % (SERVO_MAX_DEG - SERVO_MIN_DEG + 1));
+    }
+
+    static void TaskLoop(void* arg) {
+        auto* self = static_cast<Pca9685ServoController*>(arg);
+        vTaskDelay(pdMS_TO_TICKS(3000));  // 等应用初始化完成
+        int target1 = SERVO_NEUTRAL_DEG;
+        int target2 = SERVO_NEUTRAL_DEG;
+
+        while (true) {
+            bool speaking = Application::GetInstance().GetDeviceState() == kDeviceStateSpeaking;
+
+            if (speaking) {
+                // 约每 3 个刷新周期换一次随机目标，避免每帧乱跳
+                if (self->tick_ % 3 == 0) {
+                    target1 = self->RandomAngle();
+                    target2 = self->RandomAngle();
+                }
+                self->tick_++;
+                self->angle1_ = Approach(self->angle1_, target1, SERVO_STEP_DEG);
+                self->angle2_ = Approach(self->angle2_, target2, SERVO_STEP_DEG);
+            } else {
+                target1 = SERVO_NEUTRAL_DEG;
+                target2 = SERVO_NEUTRAL_DEG;
+                self->angle1_ = Approach(self->angle1_, target1, SERVO_STEP_DEG);
+                self->angle2_ = Approach(self->angle2_, target2, SERVO_STEP_DEG);
+            }
+
+            self->SetChannel(SERVO1_CHANNEL, self->angle1_);
+            self->SetChannel(SERVO2_CHANNEL, self->angle2_);
+            vTaskDelay(pdMS_TO_TICKS(SERVO_MOVE_INTERVAL_MS));
+        }
+    }
+};
 
 class CompactWifiBoardLCD : public WifiBoard {
 private:
- 
+
     Button boot_button_;
     LcdDisplay* display_;
 
@@ -104,11 +249,11 @@ private:
         gc9a01_vendor_config_t gc9107_vendor_config = {
             .init_cmds = gc9107_lcd_init_cmds,
             .init_cmds_size = sizeof(gc9107_lcd_init_cmds) / sizeof(gc9a01_lcd_init_cmd_t),
-        };        
+        };
 #else
         ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(panel_io, &panel_config, &panel));
 #endif
-        
+
         esp_lcd_panel_reset(panel);
 
         esp_lcd_panel_init(panel);
@@ -136,6 +281,7 @@ private:
     // 物联网初始化，添加对 AI 可见设备
     void InitializeTools() {
         static LampController lamp(LAMP_GPIO);
+        static Pca9685ServoController servos;
     }
 
 public:
@@ -148,7 +294,7 @@ public:
         if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
             GetBacklight()->RestoreBrightness();
         }
-        
+
     }
 
     virtual Led* GetLed() override {
