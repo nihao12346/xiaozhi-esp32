@@ -94,6 +94,13 @@ public:
             return;
         }
 
+        esp_err_t probe = i2c_master_probe(bus_, SERVO_I2C_ADDR, 100);
+        ESP_LOGI(TAG, "PCA9685 probe addr=0x%02X result=%d", SERVO_I2C_ADDR, probe);
+        if (probe != ESP_OK) {
+            ESP_LOGW(TAG, "PCA9685 not responding, servos disabled");
+            return;
+        }
+
         if (!InitPca9685()) {
             ESP_LOGW(TAG, "PCA9685 not responding, servos disabled");
             return;
@@ -104,6 +111,8 @@ public:
         angle2_ = SERVO_NEUTRAL_DEG;
         SetChannel(SERVO1_CHANNEL, angle1_);
         SetChannel(SERVO2_CHANNEL, angle2_);
+        LogChannel(SERVO1_CHANNEL, "servo1");
+        LogChannel(SERVO2_CHANNEL, "servo2");
 
         xTaskCreate(TaskLoop, "servo_ctrl", 4096, this, 5, &task_handle_);
 #endif
@@ -117,6 +126,7 @@ private:
     int angle1_ = SERVO_NEUTRAL_DEG;
     int angle2_ = SERVO_NEUTRAL_DEG;
     int tick_ = 0;
+    uint32_t write_err_ = 0;
 
     static constexpr uint8_t kMode1 = 0x00;
     static constexpr uint8_t kPrescale = 0xFE;
@@ -149,6 +159,10 @@ private:
         WriteReg(kPrescale, prescale);
         WriteReg(kMode1, (uint8_t)((mode1 & ~0x10) | 0x20));    // 清 SLEEP，置自动递增
         vTaskDelay(pdMS_TO_TICKS(1));
+        uint8_t mode1b = 0, pre = 0;
+        ReadReg(kMode1, &mode1b);
+        ReadReg(kPrescale, &pre);
+        ESP_LOGI(TAG, "PCA9685 init MODE1=0x%02X PRESCALE=%u", mode1b, pre);
         return true;
     }
 
@@ -159,7 +173,23 @@ private:
         float pulse_us = 500.0f + angle / 180.0f * 2000.0f;
         uint16_t off = (uint16_t)(pulse_us * 4096.0f / 20000.0f);
         uint8_t buf[4] = {0x00, 0x00, (uint8_t)(off & 0xFF), (uint8_t)(off >> 8)};
-        WriteRegs(kLed0OnL + ch * 4, buf, 4);
+        esp_err_t err = WriteRegs(kLed0OnL + ch * 4, buf, 4);
+        if (err != ESP_OK) {
+            write_err_++;
+            if (write_err_ <= 5 || write_err_ % 20 == 0) {
+                ESP_LOGW(TAG, "PCA9685 write ch%d err=%d (count=%d)", ch, err, write_err_);
+            }
+        }
+    }
+
+    void LogChannel(uint8_t ch, const char* name) {
+        uint8_t onL = 0, onH = 0, offL = 0, offH = 0;
+        ReadReg(kLed0OnL + ch * 4, &onL);
+        ReadReg(kLed0OnL + ch * 4 + 1, &onH);
+        ReadReg(kLed0OnL + ch * 4 + 2, &offL);
+        ReadReg(kLed0OnL + ch * 4 + 3, &offH);
+        uint16_t off = (uint16_t)(offL | (offH << 8));
+        ESP_LOGI(TAG, "%s ch%d ON=%u OFF=%u", name, ch, (uint16_t)(onL | (onH << 8)), off);
     }
 
     static int Approach(int cur, int target, int step) {
