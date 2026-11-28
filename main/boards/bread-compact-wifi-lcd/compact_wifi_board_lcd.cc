@@ -71,6 +71,8 @@ class Pca9685ServoController {
 public:
     Pca9685ServoController() {
 #if SERVO_ENABLED
+        ScanAllBuses();
+
         i2c_master_bus_config_t bus_cfg = {};
         bus_cfg.i2c_port = -1;  // 自动选 I2C 端口
         bus_cfg.sda_io_num = SERVO_I2C_SDA;
@@ -190,6 +192,34 @@ private:
         ReadReg(kLed0OnL + ch * 4 + 3, &offH);
         uint16_t off = (uint16_t)(offL | (offH << 8));
         ESP_LOGI(TAG, "%s ch%d ON=%u OFF=%u", name, ch, (uint16_t)(onL | (onH << 8)), off);
+    }
+
+    static void ScanAllBuses() {
+        static const int kPins[] = {1, 2, 8, 9, 10, 11, 12, 13, 14, 17, 38, 39};
+        for (int sda : kPins) {
+            for (int scl : kPins) {
+                if (sda == scl) continue;
+                i2c_master_bus_config_t cfg = {};
+                cfg.i2c_port = -1;
+                cfg.sda_io_num = (gpio_num_t)sda;
+                cfg.scl_io_num = (gpio_num_t)scl;
+                cfg.clk_source = I2C_CLK_SRC_DEFAULT;
+                cfg.glitch_ignore_cnt = 7;
+                cfg.flags.enable_internal_pullup = true;
+                i2c_master_bus_handle_t b = nullptr;
+                if (i2c_new_master_bus(&cfg, &b) != ESP_OK) continue;
+                if (i2c_master_probe(b, SERVO_I2C_ADDR, 15) == ESP_OK) {
+                    ESP_LOGI(TAG, "I2C SCAN found 0x%02X on SDA=%d SCL=%d", SERVO_I2C_ADDR, sda, scl);
+                    for (uint8_t a = 0x41; a <= 0x77; a++) {
+                        if (i2c_master_probe(b, a, 15) == ESP_OK) {
+                            ESP_LOGI(TAG, "I2C SCAN extra addr=0x%02X on SDA=%d SCL=%d", a, sda, scl);
+                        }
+                    }
+                }
+                i2c_del_master_bus(b);
+            }
+        }
+        ESP_LOGI(TAG, "I2C SCAN done");
     }
 
     static int Approach(int cur, int target, int step) {
