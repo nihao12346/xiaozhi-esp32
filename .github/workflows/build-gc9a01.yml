@@ -21,3 +21,8 @@ jobs:
           name: xiaozhi-gc9a01
           path: build/merged-binary.bin
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: xiaozhi-gc9a01-elf
+          path: build/**/*.elf
+          if-no-files-found: warn
