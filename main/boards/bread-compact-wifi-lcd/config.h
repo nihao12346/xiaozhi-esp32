@@ -288,7 +288,7 @@
 
 
 // ===== 双舵机（PCA9685 驱动板，I2C）：小智说话时随机摆动 =====
-#define SERVO_ENABLED             1       // 1=启用舵机  0=关闭
+#define SERVO_ENABLED             0       // 1=启用舵机  0=关闭
 #define SERVO_I2C_SDA             GPIO_NUM_9
 #define SERVO_I2C_SCL             GPIO_NUM_11
 #define SERVO_I2C_ADDR            0x40    // PCA9685 默认地址（A0~A5 全低）
